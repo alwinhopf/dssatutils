@@ -539,7 +539,12 @@ class TestComprehensive(unittest.TestCase):
         )
 
         self.assertTrue(os.path.exists(out_csv))
-        self._assert_sol_valid(os.path.join(out_sol_dir, "TEST_1.SOL"))
+        sol_path = os.path.join(out_sol_dir, "TEST_1.SOL")
+        self._assert_sol_valid(sol_path)
+        sol_lines = open(sol_path, encoding="utf-8").read().splitlines()
+        site_idx = next(i for i, l in enumerate(sol_lines) if l.startswith("@SITE")) + 1
+        self.assertAlmostEqual(float(sol_lines[site_idx][25:33]), 40.0, places=3)
+        self.assertAlmostEqual(float(sol_lines[site_idx][34:42]), -90.0, places=3)
 
     @patch("dssatutils.soil_ssurgo.requests.post")
     @patch("dssatutils.soil_ssurgo._sda_spatial_mukeys")
@@ -700,6 +705,66 @@ class TestComprehensive(unittest.TestCase):
 
         self.assertTrue(os.path.exists(out_csv))
         self._assert_sol_valid(os.path.join(out_sol_dir, "TEST_1.SOL"))
+
+    @patch("dssatutils.soil_ssurgo_alderman.requests.post")
+    @patch("dssatutils.soil_ssurgo_alderman._sda_spatial_mukeys")
+    def test_soil_ssurgo_alderman_extreme_retention_and_slmh(self, mock_mukeys, mock_post):
+        """SSURGO Alderman keeps Oa or non-bedrock, compacts SLMH, and caps SSAT <= 1.0."""
+        from dssatutils import process_soils_ssurgo_alderman
+
+        mock_mukeys.return_value = ["12345"]
+
+        def mock_sda_post_handler(url, data=None, json=None, timeout=None, **kwargs):
+            sql = ""
+            if data:
+                sql = data.get("query", "") if isinstance(data, dict) else str(data)
+            if json:
+                sql = json.get("query", "")
+            mock_resp = MagicMock()
+            mock_resp.status_code = 200
+            if "brockdepmin" in sql.lower():
+                mock_resp.json.return_value = {"Table": [["mukey", "brockdepmin"], ["12345", "200.0"]]}
+            elif "component" in sql.lower():
+                mock_resp.json.return_value = {
+                    "Table": [
+                        ["compname", "cokey", "mukey", "comppct_r", "hydgrp", "slope_r", "drainage", "albedodry_r"],
+                        ["Peat", "cokey1", "12345", "100", "D", "1.0", "Very poorly drained", "0.13"],
+                    ]
+                }
+            else:
+                mock_resp.json.return_value = {
+                    "Table": [
+                        ["hzdept_r", "hzdepb_r", "dbovendry_r", "dbtenthbar_r", "dbthirdbar_r", "dbfifteenbar_r",
+                         "wsatiated_r", "wtenthbar_r", "wthirdbar_r", "partdensity", "ksat_r", "wfifteenbar_r",
+                         "sandtotal_r", "claytotal_r", "silttotal_r", "om_r", "hzname", "fragvol_r", "cokey"],
+                        ["0", "20", None, None, "0.45", None, "100", None, "99", "2.65", "15", "95", "5", "80", "40", "30", "Oa or", None, "cokey1"],
+                        ["20", "60", None, None, "1.40", None, "45", None, "22", "2.65", "15", "10", "40", "20", "40", "1.5", "Bt", "0", "cokey1"],
+                    ]
+                }
+            return mock_resp
+
+        mock_post.side_effect = mock_sda_post_handler
+        out_csv = os.path.join(self.work, "soil_map_alderman_ext.csv")
+        out_sol_dir = os.path.join(self.work, "individual_sol_alderman_ext")
+        process_soils_ssurgo_alderman(
+            grid_points=self.shapefile,
+            output_dir_csv=out_csv,
+            output_dir_individual=out_sol_dir,
+            n_cores=1,
+            id_col="ID",
+            lat_col="LAT",
+            long_col="LONG",
+        )
+        sol_path = os.path.join(out_sol_dir, "TEST_1.SOL")
+        self._assert_sol_valid(sol_path)
+        lines = open(sol_path, encoding="utf-8").read().splitlines()
+        hdr = next(i for i, l in enumerate(lines) if l.startswith("@  SLB"))
+        row0 = lines[hdr + 1].split()
+        self.assertEqual(row0[1], "Oaor")
+        self.assertLessEqual(float(row0[4]), 1.0)
+        self.assertGreaterEqual(float(row0[4]), float(row0[3]) + 0.02 - 1e-4)
+        self.assertEqual(float(row0[11]), 0.0)
+        self.assertLessEqual(float(row0[9]) + float(row0[10]), 100.0)
 
 
 if __name__ == "__main__":

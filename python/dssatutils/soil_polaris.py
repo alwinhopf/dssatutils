@@ -69,9 +69,25 @@ def _polaris_tile(lat: float, lon: float) -> str:
     (42.35, -93.40) -> ``lat4243_lon-94-93``; (35.91, -101.40) ->
     ``lat3536_lon-102-101``.
     """
+    lat = round(lat) if abs(lat - round(lat)) <= 1e-9 else lat
+    lon = round(lon) if abs(lon - round(lon)) <= 1e-9 else lon
     s = math.floor(lat)
     w = math.floor(lon)
     return f"lat{s}{s + 1}_lon{w}{w + 1}"
+
+
+def _polaris_sample_points(src, points):
+    """Resolve sub-millimetre extent differences without moving interior points."""
+    bounds = src.bounds
+    def inside(value, lower, upper, resolution):
+        inset = max(abs(resolution) * 1e-7, 1e-10)
+        if abs(value - lower) <= 1e-9:
+            return lower + inset
+        if abs(value - upper) <= 1e-9:
+            return upper - inset
+        return value
+    return [(inside(x, bounds.left, bounds.right, src.res[0]),
+             inside(y, bounds.bottom, bounds.top, src.res[1])) for x, y in points]
 
 
 def _backtransform(var: str, value: float) -> float:
@@ -180,7 +196,7 @@ def _format_dssat_sol_file(site_data: pd.DataFrame, output_dir: str,
         "",
         f"*{soil_id[:10]:<10s}  POLARIS       {lat:9.3f} {lon:9.3f}",
         "@SITE        COUNTRY          LAT     LONG SCS FAMILY",
-        f" {soil_id[:11]:<11s} USA           {lat:9.3f} {lon:9.3f} ",
+        f" {soil_id[:11]:<11s} {'USA':<11s} {lat:8.3f} {lon:8.3f} ",
         "@ SCOM  SALB  SLU1  SLDR  SLRO  SLNF  SLPF  SMHB  SMPX  SMKE",
         "    BN   .13     6    .6    73     1     1 IB001 IB001 IB001",
         "@  SLB  SLMH  SLLL  SDUL  SSAT  SRGF  SSKS  SBDM  SLOC  SLCL  SLSI  SLCF  SLNI  SLHW  SLHB  SCEC  SADC",
@@ -264,7 +280,7 @@ def _fetch_polaris(gridfile, id_col: str, stat: str,
                 try:
                     src_path = _tile_source(var, stat, dlabel, tile, cache_dir)
                     with rasterio.open(src_path) as src:
-                        sampled = list(src.sample(pts, masked=True))
+                        sampled = list(src.sample(_polaris_sample_points(src, pts), masked=True))
                 except Exception as exc:  # missing tile (e.g. offshore) etc.
                     warnings.warn(f"POLARIS skip {var}/{stat}/{dlabel}/{tile}: {exc}")
                     continue
@@ -280,7 +296,56 @@ def _fetch_polaris(gridfile, id_col: str, stat: str,
                         "depth_center": _DEPTH_CENTERS[d],
                         "value": val,
                     })
-    return pd.DataFrame(records)
+    result = pd.DataFrame(records)
+    # Fallback (+1e-4 deg) for points within 1e-3 deg of an integer tile seam
+    # that returned all-masked values from the primary tile.
+    if not result.empty:
+        seam_idxs = [
+            i for i, (la, lo) in enumerate(zip(lats, lons))
+            if abs(lo - round(lo)) <= 1e-3 or abs(la - round(la)) <= 1e-3
+        ]
+        if seam_idxs:
+            nan_ids = {
+                uid for uid in result.groupby("ID")["value"].apply(lambda s: s.isna().all()).loc[lambda s: s].index
+            }
+            retry_idxs = [i for i in seam_idxs if ids[i] in nan_ids]
+            if retry_idxs:
+                fb_tiles: Dict[str, List[int]] = {}
+                fb_coords: Dict[int, tuple] = {}
+                for i in retry_idxs:
+                    fx = float(lons[i]) + (1e-4 if abs(lons[i] - round(lons[i])) <= 1e-3 else 0.0)
+                    fy = float(lats[i]) + (1e-4 if abs(lats[i] - round(lats[i])) <= 1e-3 else 0.0)
+                    fb_coords[i] = (fx, fy)
+                    fb_tiles.setdefault(_polaris_tile(fy, fx), []).append(i)
+                fb_records = []
+                for tile, idxs in fb_tiles.items():
+                    pts = [fb_coords[i] for i in idxs]
+                    for var in _VARS:
+                        for d, dlabel in enumerate(_DEPTH_LABELS):
+                            try:
+                                src_path = _tile_source(var, stat, dlabel, tile, cache_dir)
+                                with rasterio.open(src_path) as src:
+                                    sampled = list(src.sample(_polaris_sample_points(src, pts), masked=True))
+                            except Exception:
+                                continue
+                            for k, cell in zip(idxs, sampled):
+                                v = cell[0] if cell is not None else None
+                                val = float("nan") if (v is None or np.ma.is_masked(v)) else _backtransform(var, float(v))
+                                fb_records.append({
+                                    "ID": ids[k], "prop": var,
+                                    "depth_bottom": _DEPTH_BOTTOMS[d],
+                                    "depth_center": _DEPTH_CENTERS[d],
+                                    "value": val,
+                                })
+                if fb_records:
+                    fb_df = pd.DataFrame(fb_records)
+                    filled_ids = set(fb_df.loc[fb_df["value"].notna(), "ID"])
+                    if filled_ids:
+                        result = pd.concat(
+                            [result[~result["ID"].isin(filled_ids)], fb_df[fb_df["ID"].isin(filled_ids)]],
+                            ignore_index=True,
+                        )
+    return result
 
 
 # --------------------------------------------------------------------------- #

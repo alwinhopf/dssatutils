@@ -21,8 +21,24 @@ PSI_LL_KPA  <- 1500
 .PAW_MIN  <- 0.04
 
 polaris_tile <- function(lat, lon) {
+  if (abs(lat - round(lat)) <= 1e-9) lat <- round(lat)
+  if (abs(lon - round(lon)) <= 1e-9) lon <- round(lon)
   s <- floor(lat); w <- floor(lon)
   sprintf("lat%d%d_lon%d%d", s, s + 1L, w, w + 1L)
+}
+
+polaris_sample_points <- function(r, pts) {
+  limits <- cbind(c(terra::xmin(r), terra::ymin(r)), c(terra::xmax(r), terra::ymax(r)))
+  resolution <- terra::res(r)
+  adjusted <- pts
+  for (axis in 1:2) {
+    inset <- max(abs(resolution[axis]) * 1e-7, 1e-10)
+    near_lower <- abs(pts[, axis] - limits[axis, 1]) <= 1e-9
+    near_upper <- abs(pts[, axis] - limits[axis, 2]) <= 1e-9
+    adjusted[near_lower, axis] <- limits[axis, 1] + inset
+    adjusted[near_upper, axis] <- limits[axis, 2] - inset
+  }
+  adjusted
 }
 
 polaris_backtransform <- function(var, value) {
@@ -91,7 +107,7 @@ format_dssat_sol_file_polaris <- function(site_data, output_dir,
   cat(sprintf("! Source: %s (statistic=%s)\n\n", source_name, source_tag), file = filename, append = TRUE)
   cat(sprintf("*%-10s  POLARIS       %9.3f %9.3f\n", substr(soil_id, 1, 10), site_data$latitude[1], site_data$longitude[1]), file = filename, append = TRUE)
   cat("@SITE        COUNTRY          LAT     LONG SCS FAMILY\n", file = filename, append = TRUE)
-  cat(sprintf(" %-11s USA           %9.3f %9.3f \n", substr(soil_id, 1, 11), site_data$latitude[1], site_data$longitude[1]), file = filename, append = TRUE)
+  cat(sprintf(" %-11s %-11s %8.3f %8.3f \n", substr(soil_id, 1, 11), "USA", site_data$latitude[1], site_data$longitude[1]), file = filename, append = TRUE)
   cat("@ SCOM  SALB  SLU1  SLDR  SLRO  SLNF  SLPF  SMHB  SMPX  SMKE\n", file = filename, append = TRUE)
   cat("    BN   .13     6    .6    73     1     1 IB001 IB001 IB001\n", file = filename, append = TRUE)
   cat("@  SLB  SLMH  SLLL  SDUL  SSAT  SRGF  SSKS  SBDM  SLOC  SLCL  SLSI  SLCF  SLNI  SLHW  SLHB  SCEC  SADC\n", file = filename, append = TRUE)
@@ -146,7 +162,8 @@ polaris_extract_values <- function(src, pts, n_expected, retries = polaris_retri
   for (attempt in seq_len(retries)) {
     ans <- tryCatch({
       r <- terra::rast(src)
-      p <- terra::vect(data.frame(x = pts[, 1], y = pts[, 2]),
+      sample_pts <- polaris_sample_points(r, pts)
+      p <- terra::vect(data.frame(x = sample_pts[, 1], y = sample_pts[, 2]),
                        geom = c("x", "y"), crs = terra::crs(r))
       z <- terra::extract(r, p, ID = FALSE)
       if (is.null(z) || ncol(z) < 1L) stop("terra::extract returned no value column")
@@ -207,7 +224,52 @@ fetch_polaris <- function(gridfile, id_col, stat, cache_dir = NULL) {
       }
     }
   }
-  do.call(rbind, out[seq_len(out_i)])
+  result <- do.call(rbind, out[seq_len(out_i)])
+  # Fallback (+1e-4 deg) for points within 1e-3 deg of an integer tile seam
+  # that returned all-NA values from the primary tile.
+  if (!is.null(result) && nrow(result) > 0L) {
+    seam_idxs <- which(abs(lons - round(lons)) <= 1e-3 | abs(lats - round(lats)) <= 1e-3)
+    if (length(seam_idxs) > 0L) {
+      retry_idxs <- Filter(function(i) {
+        rows_i <- result[result$ID == ids[i], , drop = FALSE]
+        nrow(rows_i) > 0L && all(is.na(rows_i$value))
+      }, seam_idxs)
+      if (length(retry_idxs) > 0L) {
+        fb_lats <- vapply(retry_idxs, function(i) lats[i] + if (abs(lats[i] - round(lats[i])) <= 1e-3) 1e-4 else 0, numeric(1))
+        fb_lons <- vapply(retry_idxs, function(i) lons[i] + if (abs(lons[i] - round(lons[i])) <= 1e-3) 1e-4 else 0, numeric(1))
+        fb_tile_key <- mapply(polaris_tile, fb_lats, fb_lons)
+        fb_out <- list()
+        for (tile in unique(fb_tile_key)) {
+          loc <- which(fb_tile_key == tile)
+          sel <- retry_idxs[loc]
+          pts <- cbind(fb_lons[loc], fb_lats[loc])
+          for (var in .polaris_vars) {
+            for (d in seq_along(.polaris_dlabel)) {
+              vals <- tryCatch({
+                src <- polaris_tile_source(var, stat, .polaris_dlabel[d], tile, cache_dir)
+                polaris_extract_values(src, pts, length(sel))
+              }, error = function(e) rep(NA_real_, length(sel)))
+              vals <- vapply(vals, function(v) polaris_backtransform(var, v), numeric(1))
+              fb_out[[length(fb_out) + 1L]] <- data.frame(
+                ID = ids[sel], prop = var,
+                depth_bottom = .polaris_dbot[d], depth_center = .polaris_dctr[d],
+                value = vals, stringsAsFactors = FALSE
+              )
+            }
+          }
+        }
+        if (length(fb_out) > 0L) {
+          fb_df <- do.call(rbind, fb_out)
+          filled_ids <- unique(fb_df$ID[is.finite(fb_df$value)])
+          if (length(filled_ids) > 0L) {
+            result <- rbind(result[!(result$ID %in% filled_ids), , drop = FALSE],
+                            fb_df[fb_df$ID %in% filled_ids, , drop = FALSE])
+          }
+        }
+      }
+    }
+  }
+  result
 }
 
 process_soils_polaris <- function(gridfile, soilfile_csv_path, output_sol_dir,

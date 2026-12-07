@@ -59,7 +59,7 @@ ACIS_PRISM_GRID <- "21"
     trace <- !is.na(mat[, 4]) & tolower(trimws(as.character(mat[, 4]))) == "t"
     rain[trace] <- 0
     all(is.finite(tmax) & is.finite(tmin) & is.finite(rain) &
-        tmin >= -90 & tmax <= 70 & tmax >= tmin & rain >= 0 & rain <= 2000)
+        tmin >= -90 & tmin <= 70 & tmax >= -90 & tmax <= 70 & rain >= 0 & rain <= 2000)
   }, error = function(e) FALSE)
 }
 
@@ -71,7 +71,8 @@ ACIS_PRISM_GRID <- "21"
   on.exit(unlink(stage, recursive = TRUE), add = TRUE)
   weather_write_wth(df, pid, lat, lon, stage, source_label, "PRSM", wndht = -99)
   path <- file.path(stage, paste0(pid, ".WTH"))
-  if (!is_wth_valid(path, start_date = sdate, end_date = edate, required_columns = required)) return(FALSE)
+  if (!is_wth_valid(path, start_date = sdate, end_date = edate,
+                    required_columns = required, allow_temperature_inversion = TRUE)) return(FALSE)
   if (!file.rename(path, file.path(output_dir, paste0(pid, ".WTH")))) {
     stop("Failed to atomically publish PRISM weather file")
   }

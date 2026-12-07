@@ -8,6 +8,7 @@ from .weather_format import format_wth_value
 
 import math
 import os
+import re
 import time
 import warnings
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -354,6 +355,23 @@ def _calc_ssat_measured(row) -> Optional[float]:
     return _coalesce_num(ssat_wsat, ssat_tenth, ssat_third, ssat_dry)
 
 
+def _enforce_hydraulic_bounds(slll, sdul, ssat):
+    """Ensure 0.02 <= SLLL <= 0.94, SLLL+0.04 <= SDUL <= 0.98, SDUL+0.02 <= SSAT <= 1.0."""
+    if slll is not None and not math.isnan(slll):
+        slll = min(max(slll, 0.02), 0.94)
+        sdul = (
+            min(max(sdul, slll + 0.04), 0.98)
+            if (sdul is not None and not math.isnan(sdul))
+            else min(slll + 0.04, 0.98)
+        )
+        ssat = (
+            min(max(ssat, sdul + 0.02), 1.00)
+            if (ssat is not None and not math.isnan(ssat))
+            else min(sdul + 0.02, 1.00)
+        )
+    return slll, sdul, ssat
+
+
 # ---- Dominant component profile builder ----------------------------------
 
 def _build_dssat_profile_from_component(component_row, horizon_tbl: pd.DataFrame, point_id: str, lat: float, lon: float, log_file=None, standardize_layers=False) -> Optional[dict]:
@@ -410,7 +428,7 @@ def _build_dssat_profile_from_component(component_row, horizon_tbl: pd.DataFrame
     layers_list = []
     for idx, row in grouped.iterrows():
         hzname = str(row.get("hzname") or "")
-        bedrock = any(c in hzname for c in ["r", "R"])
+        bedrock = bool(re.search(r"(?:^|/|2|3)(?:R|Cr|B[a-z]*r)", hzname))
 
         fragvol_raw = row.get("fragvol_r")
         if fragvol_raw is not None and not math.isnan(fragvol_raw):
@@ -430,9 +448,9 @@ def _build_dssat_profile_from_component(component_row, horizon_tbl: pd.DataFrame
         om = _coalesce_num(row.get("om_r"), 0.0)
         soc = om / 1.724
 
-        clay = _coalesce_num(row.get("claytotal_r"), 0.0)
-        silt = _coalesce_num(row.get("silttotal_r"), 0.0)
-        sand = 100.0 - clay - silt
+        clay = min(max(_coalesce_num(row.get("claytotal_r"), 0.0), 0.0), 100.0)
+        silt = min(max(_coalesce_num(row.get("silttotal_r"), 0.0), 0.0), 100.0 - clay)
+        sand = max(0.0, 100.0 - clay - silt)
 
         if bedrock:
             SLLL_ptf = np.nan
@@ -483,14 +501,7 @@ def _build_dssat_profile_from_component(component_row, horizon_tbl: pd.DataFrame
 
     processed_layers = []
     for idx, row in layers_df.iterrows():
-        slll = row["SLLL"]
-        sdul = row["SDUL"]
-        ssat = row["SSAT"]
-
-        if slll is not None and not math.isnan(slll):
-            slll = max(slll, 0.02)
-            sdul = max(sdul, slll + 0.04) if (sdul is not None and not math.isnan(sdul)) else (slll + 0.04)
-            ssat = max(ssat, sdul + 0.01) if (ssat is not None and not math.isnan(ssat)) else (sdul + 0.01)
+        slll, sdul, ssat = _enforce_hydraulic_bounds(row["SLLL"], row["SDUL"], row["SSAT"])
 
         bedrock = row["bedrock"]
         fragvol_raw = row["fragvol_raw"]
@@ -514,9 +525,10 @@ def _build_dssat_profile_from_component(component_row, horizon_tbl: pd.DataFrame
 
         slb = int(round(row["hzdepb_r"]))
 
+        slmh_clean = re.sub(r"\s+", "", str(row["hzname"] or ""))[:5]
         processed_layers.append({
             "SLB": slb,
-            "SLMH": str(row["hzname"]) if row["hzname"] != "" and row["hzname"] is not None else "-99",
+            "SLMH": slmh_clean if slmh_clean else "-99",
             "SLLL": slll,
             "SDUL": sdul,
             "SSAT": ssat,
@@ -626,10 +638,12 @@ def _calculate_soil_properties_fallback(props_df: pd.DataFrame, top_depth: float
     om_pct = (df["om_r"] * w).sum() / total_w
     bulk_density = (df["dbthirdbar_r"] * w).sum() / total_w
 
+    clay_c = min(max(clay_pct if not np.isnan(clay_pct) else 20.0, 0.0), 100.0)
+    sand_c = min(max(sand_pct if not np.isnan(sand_pct) else 40.0, 0.0), 100.0)
     return {
-        "clay_pct": clay_pct if not np.isnan(clay_pct) else 20.0,
-        "sand_pct": sand_pct if not np.isnan(sand_pct) else 40.0,
-        "silt_pct": max(0.0, 100.0 - (clay_pct if not np.isnan(clay_pct) else 20.0) - (sand_pct if not np.isnan(sand_pct) else 40.0)),
+        "clay_pct": clay_c,
+        "sand_pct": sand_c,
+        "silt_pct": min(max(100.0 - clay_c - sand_c, 0.0), 100.0 - clay_c),
         "om_pct": om_pct if not np.isnan(om_pct) else 1.0,
         "bulk_density": bulk_density if not np.isnan(bulk_density) else 1.4,
         "depth_range": f"{top_depth}-{bottom_depth}cm"
@@ -730,10 +744,7 @@ def _build_simple_fallback_profile(lat: float, lon: float, point_id: str, mukeys
         sdul = _clip01(_ptf_saxton_sdul(row["silt_pct"], row["clay_pct"], soc, bd, 0.0))
         ssat = _clip01(_ptf_saxton_ssat(row["silt_pct"], row["clay_pct"], soc, bd, 0.0))
 
-        if slll is not None and not math.isnan(slll):
-            slll = max(slll, 0.02)
-            sdul = max(sdul, slll + 0.04) if (sdul is not None and not math.isnan(sdul)) else (slll + 0.04)
-            ssat = max(ssat, sdul + 0.01) if (ssat is not None and not math.isnan(ssat)) else (sdul + 0.01)
+        slll, sdul, ssat = _enforce_hydraulic_bounds(slll, sdul, ssat)
 
         ssks = _ptf_saxton_ssks(ssat or 0.5, sdul or 0.3, slll or 0.15, 0.0, bd)
         slb = int(round(depth_num))
@@ -853,7 +864,7 @@ def _write_dssat_soil_file(profile, output_dir):
 
     for _, lyr in profile["layers"].iterrows():
         slb = int(lyr["SLB"])
-        slmh = str(lyr["SLMH"])[:5]
+        slmh = re.sub(r"\s+", "", str(lyr["SLMH"] or ""))[:5] or "-99"
         slll = format_dssat_decimal(lyr["SLLL"], 3, 5)
         sdul = format_dssat_decimal(lyr["SDUL"], 3, 5)
         ssat = format_dssat_decimal(lyr["SSAT"], 3, 5)

@@ -45,13 +45,36 @@ def _calc_amp(df: pd.DataFrame) -> float:
     return float(annual.mean())
 
 
-def _daymet_api_url(lat: float, lon: float, start_year: int, end_year: int) -> str:
+def _daymet_parse_csv(text: str) -> pd.DataFrame:
+    lines = text.splitlines()
+    header_idx = next(i for i, ln in enumerate(lines) if ln.strip().lower().startswith("year,"))
+    df = pd.read_csv(io.StringIO("\n".join(lines[header_idx:])))
+    df.columns = [c.strip().split(" ")[0] for c in df.columns]
+    return df
+
+
+def _daymet_api_url(lat: float, lon: float, start_year: int, end_year: int,
+                    vars_param: str = "dayl,prcp,srad,tmax,tmin,vp") -> str:
     return (
         "https://daymet.ornl.gov/single-pixel/api/data"
         f"?lat={lat}&lon={lon}"
-        "&vars=dayl,prcp,srad,tmax,tmin,vp"
+        f"&vars={vars_param}"
         f"&start={start_year}-01-01&end={end_year}-12-31"
     )
+
+
+def _download_daymet_no_srad(lat: float, lon: float, year: int, timeout: int = 120) -> pd.DataFrame | None:
+    url = _daymet_api_url(lat, lon, year, year, vars_param="dayl,prcp,tmax,tmin,vp")
+    try:
+        r = requests.get(url, timeout=timeout)
+        if r.status_code == 200:
+            df = _daymet_parse_csv(r.text)
+            if not df.empty:
+                df["srad"] = np.nan
+                return df
+    except Exception:
+        return None
+    return None
 
 
 def _download_daymet(lat: float, lon: float, start_year: int, end_year: int,
@@ -63,22 +86,40 @@ def _download_daymet(lat: float, lon: float, start_year: int, end_year: int,
     """
     url = _daymet_api_url(lat, lon, start_year, end_year)
     for attempt in range(retries):
+        splitting = False
         try:
             r = requests.get(url, timeout=120)
+            body_lower = r.text.lower()
+            if ("outside" in body_lower and "coverage" in body_lower) or "tile was not found" in body_lower:
+                raise ValueError("Requested point is outside Daymet spatial coverage")
+            if r.status_code >= 500 and start_year < end_year:
+                splitting = True
+                logger.warning("Daymet HTTP %s for %s-%s; retrying individual years at the same coordinates", r.status_code, start_year, end_year)
+                frames = []
+                for year in range(start_year, end_year + 1):
+                    try:
+                        frames.append(_download_daymet(lat, lon, year, year, retries, backoff))
+                    except Exception:
+                        if frames or year >= 2025:
+                            fb = _download_daymet_no_srad(lat, lon, year)
+                            if fb is not None:
+                                logger.warning("Daymet year %s lacked srad; downloaded without srad at (%s, %s) for Bristow-Campbell estimation", year, lat, lon)
+                                frames.append(fb)
+                                continue
+                        raise
+                return pd.concat(frames, ignore_index=True)
             r.raise_for_status()
-            # Response is a CSV; skip the metadata header lines (non-numeric first lines)
-            lines = r.text.splitlines()
-            # Find the header row (contains 'year')
-            header_idx = next(i for i, ln in enumerate(lines) if ln.strip().lower().startswith("year,"))
-            csv_text = "\n".join(lines[header_idx:])
-            df = pd.read_csv(io.StringIO(csv_text))
-            # Normalize column names: strip whitespace and units
-            df.columns = [c.strip().split(" ")[0] for c in df.columns]
-            return df
+            return _daymet_parse_csv(r.text)
         except Exception as exc:
+            if splitting or "outside Daymet spatial coverage" in str(exc):
+                raise
             if attempt < retries - 1:
                 time.sleep(backoff * (attempt + 1))
             else:
+                if start_year == end_year and start_year >= 2025:
+                    fb = _download_daymet_no_srad(lat, lon, start_year)
+                    if fb is not None:
+                        return fb
                 if provider_transient(exc):
                     raise ProviderConnectivityError(str(exc)) from exc
                 raise RuntimeError(f"Daymet download failed: {exc}") from exc
@@ -130,6 +171,8 @@ def _process_single_point(args: dict) -> None:
         amp = _calc_amp(raw)
 
         # Solar radiation: srad (W/m²) × dayl (s/day) / 1e6  → MJ/m²/day
+        if "srad" not in raw.columns:
+            raw["srad"] = np.nan
         raw["srad_mj"] = (raw["srad"] * raw["dayl"]) / 1_000_000.0
 
         # Dewpoint from vapour pressure (Pa)
@@ -157,6 +200,14 @@ def _process_single_point(args: dict) -> None:
             raw = pd.concat([raw] + extra_rows, ignore_index=True)
 
         raw = raw.sort_values(["year", "yday"]).reset_index(drop=True)
+
+        missing_srad = raw["srad_mj"].isna()
+        if missing_srad.any():
+            from .weather_solar import estimate_srad_bristow_campbell
+            est_srad = estimate_srad_bristow_campbell(
+                raw["DATE"], raw["tmax"].to_numpy(), raw["tmin"].to_numpy(), lat
+            )
+            raw.loc[missing_srad, "srad_mj"] = est_srad[missing_srad.to_numpy()]
 
         # --- Write WTH file ---
         # Match header boundaries: LAT ends at column 15, LONG at column 25.

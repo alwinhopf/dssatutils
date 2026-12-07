@@ -132,8 +132,14 @@ def test_r_owner_blocks_python_and_crash_releases_lock(tmp_path):
         assert proc.stdout.readline().strip() == 'READY'
         assert ag._agera5_acquire_lock(path, .05) is None
     finally:
-        proc.kill(); proc.wait(timeout=5)
-    lock = ag._agera5_acquire_lock(path, .1)
+        if os.name == 'nt':
+            # Rscript may launch a child interpreter; terminate the test-owned tree.
+            subprocess.run([str(Path(os.environ['SystemRoot']) / 'System32/taskkill.exe'),
+                            '/F', '/T', '/PID', str(proc.pid)], capture_output=True)
+        else:
+            proc.kill()
+        proc.wait(timeout=5)
+    lock = ag._agera5_acquire_lock(path, 2)
     assert lock is not None
     ag._agera5_release_lock(lock)
 

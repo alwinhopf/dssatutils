@@ -456,7 +456,12 @@ test_that("process_soils_soilgrids runs successfully with mocks", {
   )
   
   expect_true(file.exists(output_csv))
-  assert_sol_valid(file.path(output_sol_dir, "TEST1.SOL"))
+  sol_path <- file.path(output_sol_dir, "TEST1.SOL")
+  assert_sol_valid(sol_path)
+  sol_lines <- readLines(sol_path, warn = FALSE)
+  site_idx <- grep("^@SITE", sol_lines)[1] + 1L
+  expect_equal(as.numeric(substr(sol_lines[site_idx], 26, 33)), 40.0, tolerance = 1e-3)
+  expect_equal(as.numeric(substr(sol_lines[site_idx], 35, 42)), -90.0, tolerance = 1e-3)
 })
 
 test_that("process_soils_soilgrids_online runs successfully with mocks", {
@@ -514,7 +519,12 @@ test_that("process_soils_soilgrids_online runs successfully with mocks", {
   )
   
   expect_true(file.exists(output_csv))
-  assert_sol_valid(file.path(output_sol_dir, "TEST1.SOL"))
+  sol_path <- file.path(output_sol_dir, "TEST1.SOL")
+  assert_sol_valid(sol_path)
+  sol_lines <- readLines(sol_path, warn = FALSE)
+  site_idx <- grep("^@SITE", sol_lines)[1] + 1L
+  expect_equal(as.numeric(substr(sol_lines[site_idx], 26, 33)), 40.0, tolerance = 1e-3)
+  expect_equal(as.numeric(substr(sol_lines[site_idx], 35, 42)), -90.0, tolerance = 1e-3)
 })
 
 test_that("process_soils_ssurgo runs successfully with mocks", {
@@ -594,7 +604,12 @@ test_that("process_soils_ssurgo runs successfully with mocks", {
   )
   
   expect_true(file.exists(output_csv))
-  assert_sol_valid(file.path(output_sol_dir, "TEST1.SOL"))
+  sol_path <- file.path(output_sol_dir, "TEST1.SOL")
+  assert_sol_valid(sol_path)
+  sol_lines <- readLines(sol_path, warn = FALSE)
+  site_idx <- grep("^@SITE", sol_lines)[1] + 1L
+  expect_equal(as.numeric(substr(sol_lines[site_idx], 26, 33)), 40.0, tolerance = 1e-3)
+  expect_equal(as.numeric(substr(sol_lines[site_idx], 35, 42)), -90.0, tolerance = 1e-3)
 })
 
 test_that("process_soils_ssurgo_alderman runs successfully with mocks", {
@@ -694,7 +709,111 @@ test_that("process_soils_ssurgo_alderman runs successfully with mocks", {
   )
   
   expect_true(file.exists(output_csv))
-  assert_sol_valid(file.path(output_sol_dir, "TEST1.SOL"))
+  sol_path <- file.path(output_sol_dir, "TEST1.SOL")
+  assert_sol_valid(sol_path)
+  sol_lines <- readLines(sol_path, warn = FALSE)
+  site_idx <- grep("^@SITE", sol_lines)[1] + 1L
+  expect_equal(as.numeric(substr(sol_lines[site_idx], 26, 33)), 40.0, tolerance = 1e-3)
+  expect_equal(as.numeric(substr(sol_lines[site_idx], 35, 42)), -90.0, tolerance = 1e-3)
+})
+
+test_that("process_soils_ssurgo_alderman handles Oa or, high retention, and texture sum", {
+  work_dir <- tempfile()
+  dir.create(work_dir)
+  on.exit(unlink(work_dir, recursive = TRUE))
+
+  shapefile <- data.frame(ID = "TEST1", LAT = 40.0, LONG = -90.0)
+  shapefile[["geometry"]] <- sf::st_sfc(sf::st_point(c(-90.0, 40.0)))
+  class(shapefile) <- c("sf", "data.frame")
+  attr(shapefile, "sf_column") <- "geometry"
+
+  local_mocked_bindings(
+    robust_SDA_spatialQuery_alderman = function(point_sf, what, ...) {
+      data.frame(mukey = "12345")
+    },
+    robust_SDA_query_alderman = function(query, ...) {
+      if (grepl("muaggatt", query)) {
+        data.frame(mukey = "12345", brockdepmin = "200.0")
+      } else if (grepl("component", query)) {
+        data.frame(
+          compname = "Peat", cokey = "cokey1", mukey = "12345", comppct_r = 100,
+          hydgrp = "D", slope_r = 1.0, drainage = "Very poorly drained", albedodry_r = 0.13
+        )
+      } else {
+        data.frame(
+          hzdept_r = c(0, 20),
+          hzdepb_r = c(20, 60),
+          dbovendry_r = c(NA_real_, NA_real_),
+          dbtenthbar_r = c(NA_real_, NA_real_),
+          dbthirdbar_r = c(0.45, 1.40),
+          dbfifteenbar_r = c(NA_real_, NA_real_),
+          wsatiated_r = c(100.0, 45.0),
+          wtenthbar_r = c(NA_real_, NA_real_),
+          wthirdbar_r = c(99.0, 22.0),
+          partdensity = c(2.65, 2.65),
+          ksat_r = c(15.0, 15.0),
+          wfifteenbar_r = c(95.0, 10.0),
+          sandtotal_r = c(5.0, 40.0),
+          claytotal_r = c(80.0, 20.0),
+          silttotal_r = c(40.0, 40.0),
+          om_r = c(30.0, 1.5),
+          hzname = c("Oa or", "Bt"),
+          fragvol_r = c(NA_real_, 0.0),
+          cokey = c("cokey1", "cokey1")
+        )
+      }
+    },
+    .package = "dssatutils"
+  )
+
+  local_mocked_bindings(
+    st_as_sf = function(...) {
+      sf_obj <- data.frame(ID = "TEST1")
+      sf_obj[["geometry"]] <- sf::st_sfc(sf::st_point(c(-90.0, 40.0)))
+      class(sf_obj) <- c("sf", "data.frame")
+      attr(sf_obj, "sf_column") <- "geometry"
+      sf_obj
+    },
+    st_drop_geometry = function(x) {
+      x[["geometry"]] <- NULL
+      class(x) <- "data.frame"
+      x
+    },
+    st_coordinates = function(...) matrix(c(-90.0, 40.0), nrow = 1),
+    st_as_text = function(...) "POINT(-90 40)",
+    .package = "sf"
+  )
+
+  local_mocked_bindings(
+    pblapply = function(X, FUN, ..., cl = NULL) lapply(X, FUN, ...),
+    .package = "pbapply"
+  )
+
+  output_csv <- file.path(work_dir, "soil_map.csv")
+  output_sol_dir <- file.path(work_dir, "individual_sol")
+  dir.create(output_sol_dir, recursive = TRUE, showWarnings = FALSE)
+
+  process_soils_ssurgo_alderman(
+    grid_points = shapefile,
+    output_dir_csv = output_csv,
+    output_dir_individual = output_sol_dir,
+    n_cores = 1L,
+    id_col = "ID",
+    lat_col = "LAT",
+    long_col = "LONG",
+    format_sql_func = function(x) paste0("('", x, "')")
+  )
+
+  sol_path <- file.path(output_sol_dir, "TEST1.SOL")
+  assert_sol_valid(sol_path)
+  ls <- readLines(sol_path, warn = FALSE)
+  hdr <- grep("^@  SLB", ls)[1]
+  row0 <- strsplit(trimws(ls[hdr + 1L]), "\\s+")[[1]]
+  expect_equal(row0[2], "Oaor")
+  expect_lte(as.numeric(row0[5]), 1.0)
+  expect_gte(as.numeric(row0[5]), as.numeric(row0[4]) + 0.02 - 1e-4)
+  expect_equal(as.numeric(row0[12]), 0.0)
+  expect_lte(as.numeric(row0[10]) + as.numeric(row0[11]), 100.0 + 1e-6)
 })
 
 test_that("process_soils_hwsd runs successfully with mocks", {
@@ -745,7 +864,12 @@ test_that("process_soils_hwsd runs successfully with mocks", {
   )
   
   expect_true(file.exists(output_csv))
-  assert_sol_valid(file.path(output_sol_dir, "TEST1.SOL"))
+  sol_path <- file.path(output_sol_dir, "TEST1.SOL")
+  assert_sol_valid(sol_path)
+  sol_lines <- readLines(sol_path, warn = FALSE)
+  site_idx <- grep("^@SITE", sol_lines)[1] + 1L
+  expect_equal(as.numeric(substr(sol_lines[site_idx], 26, 33)), 40.0, tolerance = 1e-3)
+  expect_equal(as.numeric(substr(sol_lines[site_idx], 35, 42)), -90.0, tolerance = 1e-3)
 })
 
 test_that("process_weather_era5_land runs successfully with mocks", {

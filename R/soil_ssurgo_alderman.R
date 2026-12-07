@@ -51,8 +51,8 @@ coalesce_num <- function(...) {
 clip01 <- function(x) pmin(pmax(x, 0.001), 0.95)
 
 sanitize_char <- function(x, default = "-99") {
-  x <- as.character(x)
-  x[is.na(x) | trimws(x) == ""] <- default
+  x <- gsub("\\s+", "", as.character(x))
+  x[is.na(x) | x == ""] <- default
   x
 }
 
@@ -556,7 +556,9 @@ build_dssat_profile_from_component <- function(component_row, horizon_tbl, point
 
   hz <- hz %>%
     dplyr::mutate(
-      bedrock = stringr::str_detect(dplyr::coalesce(hzname, ""), "[rR]"),
+      claytotal_r = pmin(pmax(coalesce_num(claytotal_r, pmax(0, 100 - coalesce_num(sandtotal_r, 0) - coalesce_num(silttotal_r, 0))), 0), 100),
+      silttotal_r = pmin(pmax(coalesce_num(silttotal_r, pmax(0, 100 - coalesce_num(sandtotal_r, 0) - claytotal_r)), 0), 100 - claytotal_r),
+      bedrock = grepl("(?:^|/|2|3)(?:R|Cr|B[a-z]*r)", dplyr::coalesce(hzname, ""), perl = TRUE),
       fragvol_raw = ifelse(is.na(fragvol_r), NA_real_, pmin(fragvol_r, 99)),
       fragvol_r = coalesce_num(fragvol_raw, 0),
       coarse_fraction = fragvol_r / 100,
@@ -587,11 +589,11 @@ build_dssat_profile_from_component <- function(component_row, horizon_tbl, point
       # below keeps a usable plant-available-water gap above the floored LL: a
       # gap of only ~0.005-0.014 still drives DSSAT's water balance to a
       # divide-by-(DUL-LL) singularity (SIGFPE mid-season), so enforce >= 0.04.
-      SLLL = pmax(clip01(coalesce_num(SLLL_raw, ifelse(bedrock, NA_real_, SLLL_ptf))), 0.02, na.rm = TRUE),
+      SLLL = pmin(pmax(clip01(coalesce_num(SLLL_raw, ifelse(bedrock, NA_real_, SLLL_ptf))), 0.02, na.rm = TRUE), 0.94, na.rm = TRUE),
       SDUL = clip01(coalesce_num(SDUL_raw, ifelse(bedrock, NA_real_, SDUL_ptf))),
       SSAT = clip01(coalesce_num(SSAT_raw, ifelse(bedrock, NA_real_, SSAT_ptf))),
-      SDUL = ifelse(is.na(SDUL), SLLL + 0.04, pmax(SDUL, SLLL + 0.04, na.rm = TRUE)),
-      SSAT = ifelse(is.na(SSAT), SDUL + 0.01, pmax(SSAT, SDUL + 0.01, na.rm = TRUE)),
+      SDUL = pmin(ifelse(is.na(SDUL), SLLL + 0.04, pmax(SDUL, SLLL + 0.04, na.rm = TRUE)), 0.98, na.rm = TRUE),
+      SSAT = pmin(ifelse(is.na(SSAT), SDUL + 0.02, pmax(SSAT, SDUL + 0.02, na.rm = TRUE)), 1.00, na.rm = TRUE),
       SLCF = ifelse(bedrock & is.na(fragvol_raw), 99, coalesce_num(fragvol_raw, 0)),
       SRGF = ifelse(bedrock, pmax(0.01, 1 - SLCF / 100), 1.0),
       SSKS = ifelse(
@@ -778,9 +780,9 @@ calculate_soil_properties_fallback <- function(soil_properties, top_depth, botto
   grouped <- ungrouped %>%
     dplyr::group_by(depth_range) %>%
     dplyr::summarize(
-      clay_pct = sum(weighted_clay, na.rm = TRUE) / sum(thickness * suppressWarnings(as.numeric(comppct_r)), na.rm = TRUE),
+      clay_pct = pmin(pmax(sum(weighted_clay, na.rm = TRUE) / sum(thickness * suppressWarnings(as.numeric(comppct_r)), na.rm = TRUE), 0), 100),
       sand_pct = sum(weighted_sand, na.rm = TRUE) / sum(thickness * suppressWarnings(as.numeric(comppct_r)), na.rm = TRUE),
-      silt_pct = 100 - clay_pct - sand_pct,
+      silt_pct = pmin(pmax(100 - clay_pct - sand_pct, 0), 100 - clay_pct),
       om_pct = sum(weighted_om, na.rm = TRUE) / sum(thickness * suppressWarnings(as.numeric(comppct_r)), na.rm = TRUE),
       bulk_density = sum(weighted_bd, na.rm = TRUE) / sum(thickness * suppressWarnings(as.numeric(comppct_r)), na.rm = TRUE),
       .groups = "drop"
@@ -895,11 +897,11 @@ build_simple_fallback_profile <- function(point_sf, point_id, lat, lon, comp_tbl
     dplyr::mutate(
       depth_num = as.numeric(sub('.*-', '', sub('cm', '', depth_range))),
       soc = om_pct / 1.724,
-      SLLL = pmax(clip01(soil_ptf_saxton_slll(silt_pct, clay_pct, soc, coalesce_num(bulk_density, 1.4), 0)), 0.02, na.rm = TRUE),
+      SLLL = pmin(pmax(clip01(soil_ptf_saxton_slll(silt_pct, clay_pct, soc, coalesce_num(bulk_density, 1.4), 0)), 0.02, na.rm = TRUE), 0.94, na.rm = TRUE),
       SDUL = clip01(soil_ptf_saxton_sdul(silt_pct, clay_pct, soc, coalesce_num(bulk_density, 1.4), 0)),
       SSAT = clip01(soil_ptf_saxton_ssat(silt_pct, clay_pct, soc, coalesce_num(bulk_density, 1.4), 0)),
-      SDUL = pmax(SDUL, SLLL + 0.04, na.rm = TRUE),
-      SSAT = pmax(SSAT, SDUL + 0.01, na.rm = TRUE),
+      SDUL = pmin(pmax(SDUL, SLLL + 0.04, na.rm = TRUE), 0.98, na.rm = TRUE),
+      SSAT = pmin(pmax(SSAT, SDUL + 0.02, na.rm = TRUE), 1.00, na.rm = TRUE),
       SLB = as.integer(round(depth_num)),
       SLMH = '-99',
       SRGF = 1.0,
